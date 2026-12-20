@@ -1,0 +1,46 @@
+name: Scheduled checks
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '53 18 * * *'
+    - cron: '23 * * * *'
+permissions: {}
+jobs:
+  availability:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Check service
+        env:
+          URL: ${{ secrets.SERVICE_URL }}
+        run: |
+          set -euo pipefail
+          curl -fs --retry 2 --max-time 20 "$URL/health" | jq -e '.ok == true' >/dev/null
+          curl -fs --retry 2 --max-time 20 "$URL/" | grep -q 'id="root"'
+  rotate:
+    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '53 18 * * *'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Rotate encrypted copy
+        env:
+          URL: ${{ secrets.SERVICE_URL }}
+          TOKEN: ${{ secrets.EXPORT_TOKEN }}
+          DEPLOY_KEY: ${{ secrets.ARCHIVE_SSH }}
+          DEST: ${{ secrets.ARCHIVE_REPO }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p ~/.ssh
+          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/id_ed25519
+          curl -fs --max-time 15 https://api.github.com/meta | jq -r '.ssh_keys[] | "github.com "+.' > ~/.ssh/known_hosts
+          export GIT_SSH_COMMAND='ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -i ~/.ssh/id_ed25519'
+          git init -q
+          git config user.name Scheduler
+          git config user.email scheduler@users.noreply.github.com
+          curl -fs --max-time 30 --retry 2 -X POST -H "Authorization: Bearer $TOKEN" "$URL/api/export-snapshot" -o snapshot.enc
+          jq -e '.version == 1 and (.body|length)>100 and (.key|length)>100' snapshot.enc >/dev/null
+          git add snapshot.enc
+          git commit -qm snapshot
+          slot=$(TZ=Asia/Seoul date +%u)
+          git push --quiet --force "$DEST" "HEAD:refs/heads/slot-$slot" >/dev/null 2>&1
